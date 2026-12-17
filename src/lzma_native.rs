@@ -24,20 +24,25 @@ struct CallbackCtx<'a> {
     on_progress: Option<&'a (dyn Fn(u64, u64) + Sync)>,
 }
 
+const SZ_ERROR_PROGRESS: i32 = 10;
+
 extern "C" fn progress_trampoline(in_pos: u64, out_pos: u64, user_data: *mut c_void) -> i32 {
     if user_data.is_null() {
         return 0;
     }
-    let ctx = unsafe { &*(user_data as *const CallbackCtx<'_>) };
-    if let Some(flag) = ctx.cancelled {
-        if flag.load(Ordering::Relaxed) {
-            return 1;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &*(user_data as *const CallbackCtx<'_>) };
+        if let Some(flag) = ctx.cancelled {
+            if flag.load(Ordering::Relaxed) {
+                return 1;
+            }
         }
-    }
-    if let Some(cb) = ctx.on_progress {
-        cb(in_pos, out_pos);
-    }
-    0
+        if let Some(cb) = ctx.on_progress {
+            cb(in_pos, out_pos);
+        }
+        0
+    }));
+    result.unwrap_or(1)
 }
 
 fn to_wide_null(path: &Path) -> Vec<u16> {
@@ -76,7 +81,7 @@ pub fn encode_unity_lzma_stream(
             &ctx as *const CallbackCtx<'_> as *mut c_void,
         )
     };
-    if code == 10 {
+    if code == SZ_ERROR_PROGRESS {
         return Err("操作已取消".to_string());
     }
     if code != 0 {

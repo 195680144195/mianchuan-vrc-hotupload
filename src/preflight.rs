@@ -28,14 +28,14 @@ pub fn normalize_avatar_unity_version(ver: &str) -> String {
 }
 
 pub fn is_standard_avatar_id(value: &str) -> bool {
-    if value.len() != 41 || !value[..5].eq_ignore_ascii_case("avtr_") {
+    if !value.is_ascii() || value.len() != 41 || !value[..5].eq_ignore_ascii_case("avtr_") {
         return false;
     }
     uuid::Uuid::parse_str(&value[5..]).is_ok()
 }
 
 pub fn is_standard_world_id(value: &str) -> bool {
-    if value.len() != 41 || !value[..5].eq_ignore_ascii_case("wrld_") {
+    if !value.is_ascii() || value.len() != 41 || !value[..5].eq_ignore_ascii_case("wrld_") {
         return false;
     }
     uuid::Uuid::parse_str(&value[5..]).is_ok()
@@ -466,5 +466,21 @@ fn scan_tt_for_avatar_ids(val: &TtValue, counts: &mut BTreeMap<String, usize>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_ascii_41_byte_ids_do_not_panic() {
+        // 13 CJK chars (39 bytes) + "ab" (2 bytes) = 41 bytes, byte 5 is mid-char
+        let cjk_41 = "测试测试测试测试测试测试测ab";
+        assert_eq!(cjk_41.len(), 41);
+        assert!(!is_standard_avatar_id(cjk_41));
+        assert!(!is_standard_world_id(cjk_41));
+        assert!(is_standard_avatar_id("avtr_12345678-1234-1234-1234-1234567890ab"));
+        assert!(is_standard_world_id("wrld_12345678-1234-1234-1234-1234567890ab"));
     }
 }

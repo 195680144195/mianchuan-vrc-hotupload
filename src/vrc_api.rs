@@ -105,13 +105,50 @@ impl<R: Read> Read for CancelableReader<R> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ApiContext {
+    pub unity_version: String,
+    pub platform: String,
+}
+
+impl Default for ApiContext {
+    fn default() -> Self {
+        Self {
+            unity_version: DEFAULT_UNITY_VERSION.to_string(),
+            platform: PLATFORM_PC.to_string(),
+        }
+    }
+}
+
+impl ApiContext {
+    pub fn new(unity_version: impl Into<String>, platform: impl Into<String>) -> Self {
+        let uv = unity_version.into();
+        let pl = platform.into();
+        Self {
+            unity_version: if uv.trim().is_empty() {
+                DEFAULT_UNITY_VERSION.to_string()
+            } else {
+                uv.trim().to_string()
+            },
+            platform: if pl.trim().is_empty() {
+                PLATFORM_PC.to_string()
+            } else {
+                pl.trim().to_string()
+            },
+        }
+    }
+}
+
+enum RetryError {
+    Transient(String),
+    Permanent(String),
+}
+
 pub struct VrcApiClient {
     api_client: Client,
     transfer_client: Client,
     auth_store: AuthStore,
     pending_login_cookies: Mutex<HashMap<String, String>>,
-    unity_version: Mutex<String>,
-    platform: Mutex<String>,
 }
 
 impl VrcApiClient {
@@ -131,40 +168,7 @@ impl VrcApiClient {
             transfer_client,
             auth_store,
             pending_login_cookies: Mutex::new(HashMap::new()),
-            unity_version: Mutex::new(DEFAULT_UNITY_VERSION.to_string()),
-            platform: Mutex::new(PLATFORM_PC.to_string()),
         })
-    }
-
-    pub fn set_context(&self, unity_version: &str, platform: &str) {
-        if !unity_version.trim().is_empty() {
-            if let Ok(mut g) = self.unity_version.lock() {
-                *g = unity_version.trim().to_string();
-            }
-        }
-        if !platform.trim().is_empty() {
-            if let Ok(mut g) = self.platform.lock() {
-                *g = platform.trim().to_string();
-            }
-        }
-    }
-
-    fn active_unity_version(&self) -> String {
-        self.unity_version
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| DEFAULT_UNITY_VERSION.to_string())
-    }
-
-    fn active_platform(&self) -> String {
-        self.platform
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| PLATFORM_PC.to_string())
-    }
-
-    pub fn has_cached_login(&self) -> bool {
-        self.auth_store.load().is_some()
     }
 
     pub fn cached_auth(&self) -> Option<AuthCache> {
@@ -254,6 +258,7 @@ impl VrcApiClient {
         &self,
         cookies: Option<&HashMap<String, String>>,
         authorization: Option<&str>,
+        ctx: &ApiContext,
     ) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -265,10 +270,10 @@ impl VrcApiClient {
             HeaderName::from_static("x-sdk-version"),
             HeaderValue::from_static(SDK_VERSION),
         );
-        if let Ok(v) = HeaderValue::from_str(&self.active_platform()) {
+        if let Ok(v) = HeaderValue::from_str(&ctx.platform) {
             h.insert(HeaderName::from_static("x-platform"), v);
         }
-        if let Ok(v) = HeaderValue::from_str(&self.active_unity_version()) {
+        if let Ok(v) = HeaderValue::from_str(&ctx.unity_version) {
             h.insert(HeaderName::from_static("x-unity-version"), v);
         }
         if let Some(c) = cookies {
@@ -287,23 +292,25 @@ impl VrcApiClient {
         h
     }
 
-    pub fn send_api(
+    #[allow(clippy::too_many_arguments)]
+    fn send_api_inner(
         &self,
         method: &str,
         endpoint: &str,
         cookies: &mut HashMap<String, String>,
         body: Option<&Value>,
         authorization: Option<&str>,
+        ctx: &ApiContext,
+        persist_cookies: bool,
         cancelled: Option<&AtomicBool>,
         on_log: Option<&(dyn Fn(&str) + Sync)>,
     ) -> Result<HttpResp, String> {
         check_cancelled(cancelled)?;
-        let url = if endpoint.starts_with("https://") || endpoint.starts_with("http://") {
-            endpoint.to_string()
-        } else {
-            format!("{API_BASE_URL}{}", endpoint.trim_start_matches('/'))
-        };
-        let headers = self.build_api_headers(Some(cookies), authorization);
+        if endpoint.contains("://") {
+            return Err("API 端点不允许使用绝对 URL。".to_string());
+        }
+        let url = format!("{API_BASE_URL}{}", endpoint.trim_start_matches('/'));
+        let headers = self.build_api_headers(Some(cookies), authorization, ctx);
         let req_method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|e| format!("无效 HTTP 方法 {method}: {e}"))?;
         let started = Instant::now();
@@ -325,7 +332,7 @@ impl VrcApiClient {
         let status = resp.status().as_u16();
         let resp_headers = resp.headers().clone();
         let text = resp.text().unwrap_or_default();
-        if Self::apply_set_cookies(&resp_headers, cookies) {
+        if Self::apply_set_cookies(&resp_headers, cookies) && persist_cookies {
             self.persist_updated_cookies(cookies);
         }
         if let Some(log) = on_log {
@@ -345,23 +352,55 @@ impl VrcApiClient {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_api(
+        &self,
+        method: &str,
+        endpoint: &str,
+        cookies: &mut HashMap<String, String>,
+        body: Option<&Value>,
+        authorization: Option<&str>,
+        ctx: &ApiContext,
+        cancelled: Option<&AtomicBool>,
+        on_log: Option<&(dyn Fn(&str) + Sync)>,
+    ) -> Result<HttpResp, String> {
+        self.send_api_inner(
+            method,
+            endpoint,
+            cookies,
+            body,
+            authorization,
+            ctx,
+            true,
+            cancelled,
+            on_log,
+        )
+    }
+
     // =========================================================================
     //  Authentication (Password + 2FA + Session)
     // =========================================================================
 
     pub fn login_start(&self, username: &str, password: &str) -> Result<LoginResult, String> {
-        let raw = format!("{username}:{password}");
+        let raw = format!(
+            "{}:{}",
+            percent_encode_rfc3986(username),
+            percent_encode_rfc3986(password)
+        );
         let basic = format!(
             "Basic {}",
             base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
         );
         let mut cookies = HashMap::new();
-        let resp = self.send_api(
+        let ctx = ApiContext::default();
+        let resp = self.send_api_inner(
             "GET",
             "auth/user",
             &mut cookies,
             None,
             Some(&basic),
+            &ctx,
+            false,
             None,
             None,
         )?;
@@ -388,19 +427,21 @@ impl VrcApiClient {
             });
         }
         let parsed: Value = serde_json::from_str(&resp.text).unwrap_or(Value::Null);
-        let req_2fa = detect_2fa_type(&parsed, &resp.text);
-        if !req_2fa.is_empty() {
-            if let Ok(mut g) = self.pending_login_cookies.lock() {
-                *g = cookies;
+        if (200..300).contains(&resp.status) {
+            let req_2fa = detect_2fa_type(&parsed, &resp.text);
+            if !req_2fa.is_empty() {
+                if let Ok(mut g) = self.pending_login_cookies.lock() {
+                    *g = cookies;
+                }
+                return Ok(LoginResult {
+                    success: false,
+                    needs_2fa: true,
+                    two_factor_type: req_2fa,
+                    display_name: String::new(),
+                    user_id: String::new(),
+                    error: String::new(),
+                });
             }
-            return Ok(LoginResult {
-                success: false,
-                needs_2fa: true,
-                two_factor_type: req_2fa,
-                display_name: String::new(),
-                user_id: String::new(),
-                error: String::new(),
-            });
         }
         if resp.status < 200 || resp.status >= 300 {
             return Ok(LoginResult {
@@ -446,8 +487,24 @@ impl VrcApiClient {
             "auth/twofactorauth/totp/verify"
         };
         let body = json!({ "code": code.trim() });
-        let verify = self.send_api("POST", endpoint, &mut cookies, Some(&body), None, None, None)?;
-        if verify.status < 200 || verify.status >= 300 {
+        let ctx = ApiContext::default();
+        let verify = self.send_api_inner(
+            "POST",
+            endpoint,
+            &mut cookies,
+            Some(&body),
+            None,
+            &ctx,
+            false,
+            None,
+            None,
+        )?;
+        let verify_json: Value = serde_json::from_str(&verify.text).unwrap_or(Value::Null);
+        let verified_ok = verify_json
+            .get("verified")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if verify.status < 200 || verify.status >= 300 || !verified_ok {
             return Ok(LoginResult {
                 success: false,
                 needs_2fa: true,
@@ -457,15 +514,37 @@ impl VrcApiClient {
                 error: format!(
                     "2FA 验证失败 (HTTP {}): {}",
                     verify.status,
-                    compact_text(&verify.text, 180)
+                    compact_text(&protect_diagnostic_text(&verify.text), 180)
                 ),
             });
         }
-        let recheck = self.send_api("GET", "auth/user", &mut cookies, None, None, None, None)?;
+        let recheck = self.send_api_inner(
+            "GET",
+            "auth/user",
+            &mut cookies,
+            None,
+            None,
+            &ctx,
+            false,
+            None,
+            None,
+        )?;
         if recheck.status < 200 || recheck.status >= 300 {
             return Err(format!("验证通过但获取用户信息失败: HTTP {}", recheck.status));
         }
         let parsed: Value = serde_json::from_str(&recheck.text).unwrap_or(Value::Null);
+        if !detect_2fa_type(&parsed, &recheck.text).is_empty()
+            || json_str(&parsed, "id").is_empty()
+        {
+            return Ok(LoginResult {
+                success: false,
+                needs_2fa: true,
+                two_factor_type: two_factor_type.to_string(),
+                display_name: String::new(),
+                user_id: String::new(),
+                error: "2FA 校验未生效，请确认验证码后重试。".to_string(),
+            });
+        }
         if let Ok(mut g) = self.pending_login_cookies.lock() {
             g.clear();
         }
@@ -491,6 +570,16 @@ impl VrcApiClient {
         }
         let display_name = json_str(user_json, "displayName");
         let user_id = json_str(user_json, "id");
+        if user_id.is_empty() {
+            return Ok(LoginResult {
+                success: false,
+                needs_2fa: false,
+                two_factor_type: String::new(),
+                display_name: String::new(),
+                user_id: String::new(),
+                error: "登录响应未包含有效的用户 ID。".to_string(),
+            });
+        }
         let cache = AuthCache {
             username: username.to_string(),
             display_name: display_name.clone(),
@@ -515,7 +604,8 @@ impl VrcApiClient {
         let Ok(mut cookies) = self.load_cookies() else {
             return Ok(None);
         };
-        let resp = self.send_api("GET", "auth/user", &mut cookies, None, None, None, None)?;
+        let ctx = ApiContext::default();
+        let resp = self.send_api("GET", "auth/user", &mut cookies, None, None, &ctx, None, None)?;
         if resp.status == 401 || resp.status == 403 {
             return Ok(None);
         }
@@ -536,9 +626,11 @@ impl VrcApiClient {
     pub fn check_file_complete(
         &self,
         file_id: &str,
+        ctx: &ApiContext,
         cancelled: Option<&AtomicBool>,
         on_log: &(dyn Fn(&str) + Sync),
     ) -> Result<Option<String>, String> {
+        validate_api_id(file_id, "file_id")?;
         let mut cookies = self.load_cookies()?;
         let resp = self.send_api(
             "GET",
@@ -546,6 +638,7 @@ impl VrcApiClient {
             &mut cookies,
             None,
             None,
+            ctx,
             cancelled,
             Some(on_log),
         )?;
@@ -569,10 +662,12 @@ impl VrcApiClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upload_file(
         &self,
         file_path: &Path,
         friendly_name: &str,
+        ctx: &ApiContext,
         cancelled: Option<Arc<AtomicBool>>,
         on_log: &(dyn Fn(&str) + Sync),
         on_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
@@ -599,6 +694,7 @@ impl VrcApiClient {
             &mut cookies,
             Some(&create_body),
             None,
+            ctx,
             cancel_ref,
             Some(on_log),
         )?;
@@ -606,9 +702,7 @@ impl VrcApiClient {
         let current_file: Value = serde_json::from_str(&create_resp.text)
             .map_err(|e| format!("解析 file JSON 失败: {e}"))?;
         let file_id = json_str(&current_file, "id");
-        if file_id.is_empty() {
-            return Err("file 响应未包含 id。".to_string());
-        }
+        validate_api_id(&file_id, "file_id")?;
 
         let sig_path =
             std::env::temp_dir().join(format!("vrca_sig_{}.sig", uuid::Uuid::new_v4().simple()));
@@ -632,6 +726,7 @@ impl VrcApiClient {
             &mut cookies,
             Some(&version_body),
             None,
+            ctx,
             cancel_ref,
             Some(on_log),
         ) {
@@ -673,6 +768,7 @@ impl VrcApiClient {
             mime_type,
             &sig_res.source_md5,
             &mut cookies,
+            ctx,
             cancelled.clone(),
             on_log,
             on_progress,
@@ -691,6 +787,7 @@ impl VrcApiClient {
             mime_type_for_ext(".sig"),
             &sig_res.signature_md5,
             &mut cookies,
+            ctx,
             cancelled.clone(),
             on_log,
             None,
@@ -700,7 +797,7 @@ impl VrcApiClient {
         }
         cleanup_sig();
 
-        let url = self.wait_for_file_url(&file_id, &mut cookies, cancel_ref, on_log)?;
+        let url = self.wait_for_file_url(&file_id, &mut cookies, ctx, cancel_ref, on_log)?;
         Ok((file_id, url))
     }
 
@@ -715,6 +812,7 @@ impl VrcApiClient {
         mime_type: &str,
         md5_bytes: &[u8; 16],
         cookies: &mut HashMap<String, String>,
+        ctx: &ApiContext,
         cancelled: Option<Arc<AtomicBool>>,
         on_log: &(dyn Fn(&str) + Sync),
         on_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
@@ -733,6 +831,7 @@ impl VrcApiClient {
                 mime_type,
                 md5_bytes,
                 cookies,
+                ctx,
                 cancelled,
                 on_log,
                 on_progress,
@@ -744,6 +843,7 @@ impl VrcApiClient {
                 file_id,
                 version_num,
                 cookies,
+                ctx,
                 cancelled,
                 on_log,
                 on_progress,
@@ -761,26 +861,37 @@ impl VrcApiClient {
         mime_type: &str,
         md5_bytes: &[u8; 16],
         cookies: &mut HashMap<String, String>,
+        ctx: &ApiContext,
         cancelled: Option<Arc<AtomicBool>>,
         on_log: &(dyn Fn(&str) + Sync),
         on_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
     ) -> Result<(), String> {
         let cancel_ref = cancelled.as_deref();
         let start_ep = format!("file/{file_id}/{version_num}/{upload_type}/start");
-        let start_resp =
-            self.send_api("PUT", &start_ep, cookies, None, None, cancel_ref, Some(on_log))?;
-        ensure_success(&start_resp, &start_ep)?;
-        let start_json: Value = serde_json::from_str(&start_resp.text).unwrap_or(Value::Null);
-        let upload_url = json_str(&start_json, "url");
-        if upload_url.is_empty() {
-            return Err(format!("{upload_type}/start 未返回上传 URL。"));
-        }
         let file_size = fs::metadata(path)
             .map_err(|e| format!("无法读取上传文件大小: {e}"))?
             .len();
         let md5_b64 = base64::engine::general_purpose::STANDARD.encode(md5_bytes);
         with_retry(&format!("simple {upload_type}"), cancel_ref, on_log, || {
-            let f = File::open(path).map_err(|e| format!("打开上传文件失败: {e}"))?;
+            let start_resp = self
+                .send_api("PUT", &start_ep, cookies, None, None, ctx, cancel_ref, Some(on_log))
+                .map_err(RetryError::Transient)?;
+            if is_transient_status(start_resp.status) {
+                return Err(RetryError::Transient(format!(
+                    "{start_ep} HTTP {} (transient)",
+                    start_resp.status
+                )));
+            }
+            ensure_success(&start_resp, &start_ep).map_err(RetryError::Permanent)?;
+            let start_json: Value = serde_json::from_str(&start_resp.text).unwrap_or(Value::Null);
+            let upload_url = json_str(&start_json, "url");
+            if upload_url.is_empty() {
+                return Err(RetryError::Permanent(format!(
+                    "{upload_type}/start 未返回上传 URL。"
+                )));
+            }
+            let f = File::open(path)
+                .map_err(|e| RetryError::Permanent(format!("打开上传文件失败: {e}")))?;
             let counter = Arc::new(AtomicU64::new(0));
             let reader = CancelableReader {
                 inner: f,
@@ -789,23 +900,27 @@ impl VrcApiClient {
                 file_size,
                 on_progress: on_progress.clone(),
             };
-            let resp = self.put_presigned_body(
-                &upload_url,
-                Body::sized(reader, file_size),
-                Some(mime_type),
-                Some(&md5_b64),
-                cookies,
-            )?;
+            let resp = self
+                .put_presigned_body(
+                    &upload_url,
+                    Body::sized(reader, file_size),
+                    Some(mime_type),
+                    Some(&md5_b64),
+                    cookies,
+                    ctx,
+                )
+                .map_err(RetryError::Transient)?;
             if is_transient_status(resp.status) {
-                return Err(format!("HTTP {} (transient)", resp.status));
+                return Err(RetryError::Transient(format!("HTTP {} (transient)", resp.status)));
             }
-            ensure_success(&resp, &format!("PUT simple {upload_type}"))?;
+            ensure_success(&resp, &format!("PUT simple {upload_type}"))
+                .map_err(RetryError::Permanent)?;
             Ok(())
         })?;
 
         let finish_ep = format!("file/{file_id}/{version_num}/{upload_type}/finish");
         let finish_resp =
-            self.send_api("PUT", &finish_ep, cookies, None, None, cancel_ref, Some(on_log))?;
+            self.send_api("PUT", &finish_ep, cookies, None, None, ctx, cancel_ref, Some(on_log))?;
         ensure_success(&finish_resp, &finish_ep)?;
         on_log(&format!("[FILE] {upload_type} 简单上传完成。"));
         Ok(())
@@ -819,6 +934,7 @@ impl VrcApiClient {
         file_id: &str,
         version_num: i32,
         cookies: &mut HashMap<String, String>,
+        ctx: &ApiContext,
         cancelled: Option<Arc<AtomicBool>>,
         on_log: &(dyn Fn(&str) + Sync),
         on_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
@@ -832,7 +948,7 @@ impl VrcApiClient {
 
         let status_ep = format!("file/{file_id}/{version_num}/{upload_type}/status");
         let status_resp =
-            self.send_api("GET", &status_ep, cookies, None, None, cancel_ref, Some(on_log))?;
+            self.send_api("GET", &status_ep, cookies, None, None, ctx, cancel_ref, Some(on_log))?;
         ensure_success(&status_resp, &status_ep)?;
         let status_json: Value = serde_json::from_str(&status_resp.text).unwrap_or(Value::Null);
         let next_part = status_json
@@ -890,6 +1006,7 @@ impl VrcApiClient {
                             part_size,
                             file_size,
                             cookies_clone,
+                            ctx,
                             cancelled_clone,
                             uploaded_clone,
                             on_log,
@@ -927,6 +1044,7 @@ impl VrcApiClient {
             cookies,
             Some(&finish_body),
             None,
+            ctx,
             cancel_ref,
             Some(on_log),
         )?;
@@ -947,6 +1065,7 @@ impl VrcApiClient {
         part_size: usize,
         file_size: u64,
         mut cookies: HashMap<String, String>,
+        ctx: &ApiContext,
         cancelled: Option<Arc<AtomicBool>>,
         uploaded_bytes: Arc<AtomicU64>,
         on_log: &(dyn Fn(&str) + Sync),
@@ -963,28 +1082,39 @@ impl VrcApiClient {
         on_log(&format!("[FILE] 上传 {upload_type} part {part_num}/{parts}..."));
         let start_ep =
             format!("file/{file_id}/{version_num}/{upload_type}/start?partNumber={part_num}");
-        let start_resp =
-            self.send_api("PUT", &start_ep, &mut cookies, None, None, cancel_ref, Some(on_log))?;
-        ensure_success(&start_resp, &start_ep)?;
-        let start_json: Value = serde_json::from_str(&start_resp.text).unwrap_or(Value::Null);
-        let upload_url = json_str(&start_json, "url");
-        if upload_url.is_empty() {
-            return Err("multipart start 未返回上传 URL。".to_string());
-        }
+        let part_high_water = Arc::new(AtomicU64::new(0));
         let etag = with_retry(&format!("{upload_type} part {part_num}"), cancel_ref, on_log, || {
-            let mut f = File::open(path).map_err(|e| format!("打开分片源文件失败: {e}"))?;
+            let start_resp = self
+                .send_api("PUT", &start_ep, &mut cookies, None, None, ctx, cancel_ref, Some(on_log))
+                .map_err(RetryError::Transient)?;
+            if is_transient_status(start_resp.status) {
+                return Err(RetryError::Transient(format!(
+                    "{start_ep} HTTP {} (transient)",
+                    start_resp.status
+                )));
+            }
+            ensure_success(&start_resp, &start_ep).map_err(RetryError::Permanent)?;
+            let start_json: Value = serde_json::from_str(&start_resp.text).unwrap_or(Value::Null);
+            let upload_url = json_str(&start_json, "url");
+            if upload_url.is_empty() {
+                return Err(RetryError::Permanent(
+                    "multipart start 未返回上传 URL。".to_string(),
+                ));
+            }
+            let mut f = File::open(path)
+                .map_err(|e| RetryError::Permanent(format!("打开分片源文件失败: {e}")))?;
             f.seek(SeekFrom::Start(offset))
-                .map_err(|e| format!("分片 seek 失败: {e}"))?;
+                .map_err(|e| RetryError::Permanent(format!("分片 seek 失败: {e}")))?;
             let limited = f.take(len);
             let part_counter = Arc::new(AtomicU64::new(0));
             let part_cb: Option<Arc<dyn Fn(u64, u64) + Send + Sync>> = on_progress.as_ref().map(|cb| {
                 let cb = cb.clone();
                 let global = uploaded_bytes.clone();
-                let prev = Arc::new(AtomicU64::new(0));
+                let high = part_high_water.clone();
                 Arc::new(move |part_done: u64, _part_len: u64| {
-                    let old = prev.swap(part_done, Ordering::Relaxed);
-                    let delta = part_done.saturating_sub(old);
-                    if delta > 0 {
+                    let prev_high = high.fetch_max(part_done, Ordering::Relaxed);
+                    if part_done > prev_high {
+                        let delta = part_done - prev_high;
                         let total = global.fetch_add(delta, Ordering::Relaxed) + delta;
                         cb(total.min(file_size), file_size);
                     }
@@ -997,17 +1127,21 @@ impl VrcApiClient {
                 file_size: len,
                 on_progress: part_cb,
             };
-            let resp = self.put_presigned_body(
-                &upload_url,
-                Body::sized(reader, len),
-                None,
-                None,
-                &cookies,
-            )?;
+            let resp = self
+                .put_presigned_body(
+                    &upload_url,
+                    Body::sized(reader, len),
+                    None,
+                    None,
+                    &cookies,
+                    ctx,
+                )
+                .map_err(RetryError::Transient)?;
             if is_transient_status(resp.status) {
-                return Err(format!("HTTP {} (transient)", resp.status));
+                return Err(RetryError::Transient(format!("HTTP {} (transient)", resp.status)));
             }
-            ensure_success(&resp, &format!("PUT part {part_num}"))?;
+            ensure_success(&resp, &format!("PUT part {part_num}"))
+                .map_err(RetryError::Permanent)?;
             let tag = resp
                 .headers
                 .get("etag")
@@ -1016,7 +1150,9 @@ impl VrcApiClient {
                 .trim_matches(|c| c == '"' || c == '\'')
                 .to_string();
             if tag.is_empty() {
-                return Err("multipart part 未返回 ETag。".to_string());
+                return Err(RetryError::Transient(
+                    "multipart part 未返回 ETag。".to_string(),
+                ));
             }
             Ok(tag)
         })?;
@@ -1030,9 +1166,11 @@ impl VrcApiClient {
         content_type: Option<&str>,
         content_md5_b64: Option<&str>,
         cookies: &HashMap<String, String>,
+        ctx: &ApiContext,
     ) -> Result<HttpResp, String> {
+        validate_https_url(url, "上传 URL")?;
         let mut headers = if is_vrchat_host(url) {
-            self.build_api_headers(Some(cookies), None)
+            self.build_api_headers(Some(cookies), None, ctx)
         } else {
             let mut h = HeaderMap::new();
             h.insert(USER_AGENT, HeaderValue::from_static(UPLOAD_USER_AGENT));
@@ -1069,6 +1207,7 @@ impl VrcApiClient {
         &self,
         file_id: &str,
         cookies: &mut HashMap<String, String>,
+        ctx: &ApiContext,
         cancelled: Option<&AtomicBool>,
         on_log: &(dyn Fn(&str) + Sync),
     ) -> Result<String, String> {
@@ -1078,17 +1217,20 @@ impl VrcApiClient {
         for attempt in 0..100 {
             check_cancelled(cancelled)?;
             let resp = with_retry("file completion status", cancelled, on_log, || {
-                let r = self.send_api(
-                    "GET",
-                    &format!("file/{file_id}"),
-                    cookies,
-                    None,
-                    None,
-                    cancelled,
-                    Some(on_log),
-                )?;
+                let r = self
+                    .send_api(
+                        "GET",
+                        &format!("file/{file_id}"),
+                        cookies,
+                        None,
+                        None,
+                        ctx,
+                        cancelled,
+                        Some(on_log),
+                    )
+                    .map_err(RetryError::Transient)?;
                 if is_transient_status(r.status) {
-                    return Err(format!("HTTP {} (transient)", r.status));
+                    return Err(RetryError::Transient(format!("HTTP {} (transient)", r.status)));
                 }
                 Ok(r)
             })?;
@@ -1146,6 +1288,7 @@ impl VrcApiClient {
         on_log: &(dyn Fn(&str) + Sync),
     ) -> Result<String, String> {
         let mut cookies = self.load_cookies()?;
+        let ctx = ApiContext::new(unity_version, PLATFORM_PC);
         let body = json!({
             "name": name,
             "description": description,
@@ -1161,15 +1304,14 @@ impl VrcApiClient {
             &mut cookies,
             Some(&body),
             None,
+            &ctx,
             cancelled,
             Some(on_log),
         )?;
         ensure_success(&resp, "POST avatars")?;
         let val: Value = serde_json::from_str(&resp.text).unwrap_or(Value::Null);
         let id = json_str(&val, "id");
-        if id.is_empty() {
-            return Err("avatars 响应未包含 id。".to_string());
-        }
+        validate_api_id(&id, "avatar_id")?;
         Ok(id)
     }
 
@@ -1186,7 +1328,9 @@ impl VrcApiClient {
         cancelled: Option<&AtomicBool>,
         on_log: &(dyn Fn(&str) + Sync),
     ) -> Result<(), String> {
+        validate_api_id(avatar_id, "avatar_id")?;
         let mut cookies = self.load_cookies()?;
+        let ctx = ApiContext::new(unity_version, PLATFORM_PC);
         let body = json!({
             "name": name,
             "description": description,
@@ -1204,6 +1348,7 @@ impl VrcApiClient {
             &mut cookies,
             Some(&body),
             None,
+            &ctx,
             cancelled,
             Some(on_log),
         )?;
@@ -1214,9 +1359,11 @@ impl VrcApiClient {
     pub fn inspect_file_security(
         &self,
         file_id: &str,
+        ctx: &ApiContext,
         cancelled: Option<&AtomicBool>,
         on_log: &(dyn Fn(&str) + Sync),
     ) -> Result<FileSecurityInfo, String> {
+        validate_api_id(file_id, "file_id")?;
         let mut cookies = self.load_cookies()?;
         let resp = self.send_api(
             "GET",
@@ -1224,6 +1371,7 @@ impl VrcApiClient {
             &mut cookies,
             None,
             None,
+            ctx,
             cancelled,
             Some(on_log),
         )?;
@@ -1256,10 +1404,11 @@ impl VrcApiClient {
 
         if ext.eq_ignore_ascii_case(".vrca") && version > 0 {
             let sec_ep = format!("analysis/{file_id}/{version}/security");
-            match self.send_api("GET", &sec_ep, &mut cookies, None, None, cancelled, Some(on_log)) {
+            match self.send_api("GET", &sec_ep, &mut cookies, None, None, ctx, cancelled, Some(on_log)) {
                 Ok(sec_resp) => {
                     info.security_status_code = sec_resp.status as i32;
-                    info.security_message = compact_text(&sec_resp.text, 180);
+                    info.security_message =
+                        compact_text(&protect_diagnostic_text(&sec_resp.text), 180);
                     if (200..300).contains(&sec_resp.status) {
                         info.security_analysis = "available".to_string();
                     } else if sec_resp.status == 403 {
@@ -1270,7 +1419,7 @@ impl VrcApiClient {
                 }
                 Err(e) => {
                     info.security_analysis = "error".to_string();
-                    info.security_message = compact_text(&e, 180);
+                    info.security_message = compact_text(&protect_diagnostic_text(&e), 180);
                 }
             }
         }
@@ -1280,6 +1429,7 @@ impl VrcApiClient {
     pub fn wait_for_avatar_security_analysis(
         &self,
         file_id: &str,
+        ctx: &ApiContext,
         cancelled: Option<&AtomicBool>,
         on_log: &(dyn Fn(&str) + Sync),
         on_progress: Option<&(dyn Fn(u8) + Sync)>,
@@ -1291,7 +1441,7 @@ impl VrcApiClient {
         const MAX_ATTEMPTS: usize = 100;
         for attempt in 1..=MAX_ATTEMPTS {
             check_cancelled(cancelled)?;
-            last = self.inspect_file_security(file_id, cancelled, on_log)?;
+            last = self.inspect_file_security(file_id, ctx, cancelled, on_log)?;
             on_log(&format!(
                 "[SECURITY] check {attempt}/{MAX_ATTEMPTS}: status={} analysis={}",
                 last.security_status_code, last.security_analysis
@@ -1324,12 +1474,13 @@ impl VrcApiClient {
         avatar_id: &str,
         image_file_id: &str,
         bundle_file_id: &str,
+        ctx: &ApiContext,
         on_log: &(dyn Fn(&str) + Sync),
     ) {
         let Ok(mut cookies) = self.load_cookies() else {
             return;
         };
-        if !avatar_id.is_empty() {
+        if !avatar_id.is_empty() && validate_api_id(avatar_id, "avatar_id").is_ok() {
             on_log(&format!("[ROLLBACK] 删除未提交完成的 avatar 记录: {avatar_id}"));
             match self.send_api(
                 "DELETE",
@@ -1337,6 +1488,7 @@ impl VrcApiClient {
                 &mut cookies,
                 None,
                 None,
+                ctx,
                 None,
                 Some(on_log),
             ) {
@@ -1348,7 +1500,7 @@ impl VrcApiClient {
             }
         }
         for fid in [image_file_id, bundle_file_id] {
-            if !fid.is_empty() {
+            if !fid.is_empty() && validate_api_id(fid, "file_id").is_ok() {
                 on_log(&format!("[ROLLBACK] 删除本次新建的文件记录: {fid}"));
                 match self.send_api(
                     "DELETE",
@@ -1356,6 +1508,7 @@ impl VrcApiClient {
                     &mut cookies,
                     None,
                     None,
+                    ctx,
                     None,
                     Some(on_log),
                 ) {
@@ -1378,20 +1531,26 @@ impl VrcApiClient {
         world_id: &str,
         cancelled: Option<&AtomicBool>,
         on_log: &(dyn Fn(&str) + Sync),
-    ) -> Result<ExistingWorldMeta, String> {
+    ) -> Result<Option<ExistingWorldMeta>, String> {
+        validate_api_id(world_id, "world_id")?;
         let mut cookies = self.load_cookies()?;
+        let ctx = ApiContext::default();
         let resp = self.send_api(
             "GET",
             &format!("worlds/{world_id}"),
             &mut cookies,
             None,
             None,
+            &ctx,
             cancelled,
             Some(on_log),
         )?;
+        if resp.status == 404 {
+            return Ok(None);
+        }
         ensure_success(&resp, &format!("GET worlds/{world_id}"))?;
         let v: Value = serde_json::from_str(&resp.text).unwrap_or(Value::Null);
-        Ok(ExistingWorldMeta {
+        Ok(Some(ExistingWorldMeta {
             world_id: world_id.to_string(),
             author_id: json_str(&v, "authorId"),
             name: json_str(&v, "name"),
@@ -1407,7 +1566,7 @@ impl VrcApiClient {
                 .and_then(|x| x.as_array())
                 .cloned()
                 .unwrap_or_default(),
-        })
+        }))
     }
 
     pub fn submit_world_record(
@@ -1416,7 +1575,9 @@ impl VrcApiClient {
         cancelled: Option<&AtomicBool>,
         on_log: &(dyn Fn(&str) + Sync),
     ) -> Result<(), String> {
+        validate_api_id(&payload.world_id, "world_id")?;
         let mut cookies = self.load_cookies()?;
+        let ctx = ApiContext::new(&payload.unity_version, &payload.platform);
         let mut map = serde_json::Map::new();
         if !payload.update_existing {
             map.insert("id".to_string(), Value::String(payload.world_id.clone()));
@@ -1473,6 +1634,7 @@ impl VrcApiClient {
             &mut cookies,
             Some(&body),
             None,
+            &ctx,
             cancelled,
             Some(on_log),
         )?;
@@ -1483,10 +1645,12 @@ impl VrcApiClient {
     pub fn wait_for_world_file_processing(
         &self,
         file_id: &str,
+        ctx: &ApiContext,
         cancelled: Option<&AtomicBool>,
         on_log: &(dyn Fn(&str) + Sync),
         on_progress: Option<&(dyn Fn(u8) + Sync)>,
     ) -> Result<String, String> {
+        validate_api_id(file_id, "file_id")?;
         let mut cookies = self.load_cookies()?;
         let mut last_status = "unknown".to_string();
         for attempt in 1..=12 {
@@ -1497,6 +1661,7 @@ impl VrcApiClient {
                 &mut cookies,
                 None,
                 None,
+                ctx,
                 cancelled,
                 Some(on_log),
             )?;
@@ -1533,13 +1698,14 @@ impl VrcApiClient {
 
     pub fn list_vrca_files(&self) -> Result<Vec<VrcaFileEntry>, String> {
         let mut cookies = self.load_cookies()?;
-        let avatar_meta = self.list_own_avatar_metadata(&mut cookies)?;
+        let ctx = ApiContext::default();
+        let avatar_meta = self.list_own_avatar_metadata(&mut cookies, &ctx)?;
         let mut entries = Vec::new();
         let page_size = 100usize;
         let mut offset = 0usize;
-        loop {
+        while offset < 50_000 {
             let ep = format!("files?n={page_size}&offset={offset}");
-            let resp = self.send_api("GET", &ep, &mut cookies, None, None, None, None)?;
+            let resp = self.send_api("GET", &ep, &mut cookies, None, None, &ctx, None, None)?;
             if resp.status == 401 || resp.status == 403 {
                 return Err("未登录或登录已过期，请重新登录。".to_string());
             }
@@ -1617,16 +1783,17 @@ impl VrcApiClient {
     fn list_own_avatar_metadata(
         &self,
         cookies: &mut HashMap<String, String>,
+        ctx: &ApiContext,
     ) -> Result<HashMap<String, (String, String, String, String, String, String)>, String> {
         let mut map: HashMap<String, (String, String, String, String, String, String)> =
             HashMap::new();
         let page_size = 100usize;
         let mut offset = 0usize;
-        loop {
+        while offset < 50_000 {
             let ep = format!(
                 "avatars?user=me&releaseStatus=all&sort=updated&order=descending&n={page_size}&offset={offset}"
             );
-            let resp = self.send_api("GET", &ep, cookies, None, None, None, None)?;
+            let resp = self.send_api("GET", &ep, cookies, None, None, ctx, None, None)?;
             if resp.status == 401 || resp.status == 403 {
                 return Err("未登录或登录已过期，请重新登录。".to_string());
             }
@@ -1673,9 +1840,11 @@ impl VrcApiClient {
     }
 
     pub fn download_image_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+        validate_https_url(url, "封面 URL")?;
         let cookies = self.load_cookies()?;
+        let ctx = ApiContext::default();
         let headers = if is_vrchat_host(url) {
-            self.build_api_headers(Some(&cookies), None)
+            self.build_api_headers(Some(&cookies), None, &ctx)
         } else {
             let mut h = HeaderMap::new();
             h.insert(USER_AGENT, HeaderValue::from_static(UPLOAD_USER_AGENT));
@@ -1715,12 +1884,14 @@ impl VrcApiClient {
         on_progress: Option<&(dyn Fn(u64, u64) + Sync)>,
     ) -> Result<u64, String> {
         check_cancelled(cancelled)?;
+        validate_https_url(url, "下载 URL")?;
         let cookies = self.load_cookies()?;
+        let ctx = ApiContext::default();
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建下载目录失败: {e}"))?;
         }
         let headers = if is_vrchat_host(url) {
-            self.build_api_headers(Some(&cookies), None)
+            self.build_api_headers(Some(&cookies), None, &ctx)
         } else {
             let mut h = HeaderMap::new();
             h.insert(USER_AGENT, HeaderValue::from_static(UPLOAD_USER_AGENT));
@@ -1781,6 +1952,66 @@ impl VrcApiClient {
 //  Helpers
 // =========================================================================
 
+fn percent_encode_rfc3986(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn validate_api_id(id: &str, label: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!("无效的 {label}: {id}"));
+    }
+    Ok(())
+}
+
+fn validate_https_url(url: &str, label: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| format!("无效的 {label}"))?;
+    if !parsed.scheme().eq_ignore_ascii_case("https") {
+        return Err(format!("{label} 必须使用 HTTPS 协议。"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("{label} 缺少主机名。"))?;
+    let host_l = host.to_ascii_lowercase();
+    if host_l == "localhost" || host_l.ends_with(".local") || host_l.ends_with(".localhost") {
+        return Err(format!("{label} 不允许指向本地地址。"));
+    }
+    let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
+        let disallowed = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if disallowed {
+            return Err(format!("{label} 不允许指向内网或回环地址。"));
+        }
+    }
+    Ok(parsed)
+}
+
 pub fn extract_file_id(url: &str) -> String {
     let lower = url.to_ascii_lowercase();
     let Some(idx) = lower.find("file_") else {
@@ -1800,6 +2031,9 @@ pub fn extract_file_id(url: &str) -> String {
 
 fn is_vrchat_host(url: &str) -> bool {
     if let Ok(parsed) = reqwest::Url::parse(url) {
+        if !parsed.scheme().eq_ignore_ascii_case("https") {
+            return false;
+        }
         if let Some(host) = parsed.host_str() {
             return host.eq_ignore_ascii_case("vrchat.cloud")
                 || host.to_ascii_lowercase().ends_with(".vrchat.cloud");
@@ -1958,14 +2192,15 @@ fn with_retry<T, F>(
     mut f: F,
 ) -> Result<T, String>
 where
-    F: FnMut() -> Result<T, String>,
+    F: FnMut() -> Result<T, RetryError>,
 {
     let mut last_err = String::new();
     for attempt in 1..=MAX_RETRY_ATTEMPTS {
         check_cancelled(cancelled)?;
         match f() {
             Ok(v) => return Ok(v),
-            Err(e) => {
+            Err(RetryError::Permanent(e)) => return Err(e),
+            Err(RetryError::Transient(e)) => {
                 if e.contains("上传任务已停止") {
                     return Err(e);
                 }
@@ -1982,4 +2217,33 @@ where
         }
     }
     Err(format!("{label} 重试后仍失败: {last_err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_and_host_checks_enforced() {
+        assert!(is_vrchat_host("https://api.vrchat.cloud/api/1/files"));
+        assert!(!is_vrchat_host("http://api.vrchat.cloud/api/1/files"));
+        assert!(!is_vrchat_host("https://evilvrchat.cloud/x"));
+        assert!(validate_https_url("http://files.vrchat.cloud/a", "test").is_err());
+        assert!(validate_https_url("https://127.0.0.1/a", "test").is_err());
+        assert!(validate_https_url("https://localhost/a", "test").is_err());
+        assert!(validate_https_url("https://192.168.1.1/a", "test").is_err());
+        assert!(validate_https_url("https://files.vrchat.cloud/a", "test").is_ok());
+    }
+
+    #[test]
+    fn rfc3986_percent_encoding_handles_specials() {
+        assert_eq!(percent_encode_rfc3986("user+1:p@ss%"), "user%2B1%3Ap%40ss%25");
+    }
+
+    #[test]
+    fn api_id_rejects_traversal() {
+        assert!(validate_api_id("file_1234-abcd", "file_id").is_ok());
+        assert!(validate_api_id("../users", "file_id").is_err());
+        assert!(validate_api_id("file_1?x=1", "file_id").is_err());
+    }
 }

@@ -145,6 +145,14 @@ pub struct TaskCheckpoint {
     pub unity_version: String,
     pub stage: String,
     pub updated_at_utc: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub release_status: String,
+    #[serde(default)]
+    pub quest_source_path: String,
+    #[serde(default)]
+    pub quest_signature_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

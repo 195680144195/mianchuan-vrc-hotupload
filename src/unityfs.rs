@@ -10,6 +10,8 @@ use xz2::stream::Stream;
 
 const MAX_META_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BLOCK_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_LZMA_META_MEM: u64 = 64 * 1024 * 1024;
+const MAX_LZMA_DATA_MEM: u64 = 256 * 1024 * 1024;
 const LZ4_CHUNK_SIZE: usize = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,7 +208,10 @@ impl UnityFsBundle {
         } else {
             bundle_size
         };
-        if data_start + total_compressed > data_limit {
+        if data_start
+            .checked_add(total_compressed)
+            .map_or(true, |end| end > data_limit)
+        {
             return Err("UnityFS 压缩数据块超出文件物理边界".to_string());
         }
 
@@ -294,11 +299,16 @@ impl UnityFsBundle {
             let comp_type = block.flags & 0x3F;
             let csize = block.compressed_size as usize;
             let usize_len = block.uncompressed_size as usize;
-            if usize_len > MAX_BLOCK_BYTES {
-                return Err(format!("块 #{idx} 解压尺寸异常过大: {usize_len}"));
+            if usize_len > MAX_BLOCK_BYTES || csize > MAX_BLOCK_BYTES {
+                return Err(format!("块 #{idx} 尺寸异常过大: comp={csize}, uncomp={usize_len}"));
             }
             match comp_type {
                 0 => {
+                    if csize != usize_len {
+                        return Err(format!(
+                            "未压缩块 #{idx} 尺寸不一致 (comp={csize}, uncomp={usize_len})"
+                        ));
+                    }
                     let mut rem = csize;
                     while rem > 0 {
                         let want = rem.min(copy_buf.len());
@@ -323,7 +333,7 @@ impl UnityFsBundle {
                     let lzma_hdr = build_lzma_alone_header(&props, u64::MAX);
                     let limited = (&mut src).take((csize - 5) as u64);
                     let chained = Cursor::new(lzma_hdr).chain(limited);
-                    let stream = Stream::new_lzma_decoder(u64::MAX)
+                    let stream = Stream::new_lzma_decoder(MAX_LZMA_DATA_MEM)
                         .map_err(|e| format!("创建 LZMA 解码器失败: {e}"))?;
                     let mut dec = XzDecoder::new_stream(chained, stream);
                     let mut rem = usize_len;
@@ -843,7 +853,7 @@ fn decompress_unity_block(
             let mut alone = Vec::with_capacity(13 + comp.len() - 5);
             alone.extend_from_slice(&hdr);
             alone.extend_from_slice(&comp[5..]);
-            let stream = Stream::new_lzma_decoder(u64::MAX).map_err(|e| e.to_string())?;
+            let stream = Stream::new_lzma_decoder(MAX_LZMA_META_MEM).map_err(|e| e.to_string())?;
             let mut dec = XzDecoder::new_stream(Cursor::new(alone), stream);
             let mut out = vec![0u8; uncompressed_size];
             dec.read_exact(&mut out).map_err(|e| format!("LZMA 元数据解压失败: {e}"))?;

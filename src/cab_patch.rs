@@ -114,6 +114,9 @@ pub fn rewrite_cab_names_in_bytes(
     preferred_avatar_id: Option<&str>,
 ) -> Result<CabRewriteOutcome, String> {
     if let Some(ov) = cab_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if !ov.is_ascii() {
+            return Err(format!("无效的 CAB 覆盖值: {ov}"));
+        }
         let new_cab = if ov.len() >= 4 && ov[..4].eq_ignore_ascii_case("CAB-") {
             format!("CAB-{}", ov[4..].to_ascii_lowercase())
         } else {

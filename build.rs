@@ -1,7 +1,6 @@
 fn main() {
     let sdk = "native/lzma-sdk/C";
-    let sources = [
-        "native/lzma_bridge.c",
+    let sdk_sources = [
         "native/lzma-sdk/C/LzmaEnc.c",
         "native/lzma-sdk/C/LzFind.c",
         "native/lzma-sdk/C/LzFindMt.c",
@@ -10,30 +9,59 @@ fn main() {
         "native/lzma-sdk/C/CpuArch.c",
         "native/lzma-sdk/C/Alloc.c",
     ];
-    for s in &sources {
+    println!("cargo:rerun-if-changed=native/lzma_bridge.c");
+    for s in &sdk_sources {
         println!("cargo:rerun-if-changed={}", s);
     }
-    let mut build = cc::Build::new();
-    build
+
+    let mut bridge_build = cc::Build::new();
+    bridge_build
+        .include(sdk)
+        .define("UNICODE", None)
+        .define("_UNICODE", None)
+        .define("NDEBUG", None)
+        .opt_level(3)
+        .file("native/lzma_bridge.c");
+    bridge_build.compile("lzma_native");
+
+    let mut sdk_build = cc::Build::new();
+    sdk_build
         .include(sdk)
         .define("UNICODE", None)
         .define("_UNICODE", None)
         .define("NDEBUG", None)
         .opt_level(3)
         .warnings(false);
-    for s in &sources {
-        build.file(s);
+    for s in &sdk_sources {
+        sdk_build.file(s);
     }
-    build.compile("lzma_native");
+    sdk_build.compile("lzma_sdk");
 
-    #[cfg(target_os = "windows")]
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winres::WindowsResource::new();
         if std::path::Path::new("assets/app.ico").exists() {
             res.set_icon("assets/app.ico");
         }
-        res.set("ProductName", "Mianchuan VRC Uploader");
-        res.set("FileDescription", "Mianchuan VRC Hot Uploader (Rust + WebView2)");
-        let _ = res.compile();
+        res.set("ProductName", "VRC Hot Uploader");
+        res.set("FileDescription", "VRC Hot Uploader (Rust + WebView2)");
+        if res.compile().is_err() {
+            // Fallback for Linux cross-compilation to Windows MSVC using llvm-rc
+            if let Ok(out_dir) = std::env::var("OUT_DIR") {
+                let rc_path = std::path::Path::new(&out_dir).join("resource.rc");
+                let res_path = std::path::Path::new(&out_dir).join("resource.res");
+                if rc_path.exists() {
+                    let ok = std::process::Command::new("llvm-rc")
+                        .arg("/FO")
+                        .arg(&res_path)
+                        .arg(&rc_path)
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if ok && res_path.exists() {
+                        println!("cargo:rustc-link-arg-bins={}", res_path.display());
+                    }
+                }
+            }
+        }
     }
 }

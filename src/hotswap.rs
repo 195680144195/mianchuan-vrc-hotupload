@@ -240,7 +240,9 @@ fn derive_root_prefab_name(asset_bundle_name: &str, old_id: &str, new_id: &str) 
     let norm = replaced.replace('\\', "/");
     let leaf = norm.rsplit('/').next().unwrap_or(&norm);
     let suffix = ".prefab.unity3d";
-    let trimmed = if leaf.len() >= suffix.len() && leaf[leaf.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+    let trimmed = if leaf.len() >= suffix.len()
+        && leaf.as_bytes()[leaf.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    {
         &leaf[..leaf.len() - suffix.len()]
     } else {
         leaf
@@ -742,9 +744,7 @@ pub fn hotswap_world(
             }),
         )?;
 
-        let mut target_node_idx: Option<usize> = None;
-        let mut target_sf: Option<SerializedAssetFile> = None;
-        let mut target_pm_pid: Option<i64> = None;
+        let mut patched_nodes: Vec<(usize, SerializedAssetFile, Vec<i64>)> = Vec::new();
         let mut old_id = String::new();
 
         for node in &bundle.nodes {
@@ -757,6 +757,7 @@ pub fn hotswap_world(
             let Ok(sf) = SerializedAssetFile::parse(node.index, node.name.clone(), bytes) else {
                 continue;
             };
+            let mut node_pm_pids: Vec<i64> = Vec::new();
             for info in sf.assets_of_class(114) {
                 let Ok(val) = sf.read_object_filtered(info, &["blueprintId"]) else {
                     continue;
@@ -767,29 +768,29 @@ pub fn hotswap_world(
                 if !is_standard_world_id(&bp) {
                     continue;
                 }
-                if target_pm_pid.is_some() && !old_id.eq_ignore_ascii_case(&bp) {
+                if !old_id.is_empty() && !old_id.eq_ignore_ascii_case(&bp) {
                     return Err("发现多个不同的世界 PipelineManager blueprintId，拒绝模糊改写".to_string());
                 }
-                target_node_idx = Some(node.index);
-                target_pm_pid = Some(info.path_id);
                 old_id = bp;
+                node_pm_pids.push(info.path_id);
             }
-            if target_pm_pid.is_some() {
+            if !node_pm_pids.is_empty() {
                 on_log(&format!(
-                    "[HOTSWAP] 定位世界 PipelineManager 于目录 #{} ({}), old_id={}",
-                    node.index, node.name, old_id
+                    "[HOTSWAP] 定位世界 PipelineManager 于目录 #{} ({}), count={}, old_id={}",
+                    node.index,
+                    node.name,
+                    node_pm_pids.len(),
+                    old_id
                 ));
-                target_sf = Some(sf);
-                break;
+                patched_nodes.push((node.index, sf, node_pm_pids));
             }
         }
 
-        let (node_idx, sf, pm_pid) = match (target_node_idx, target_sf, target_pm_pid) {
-            (Some(i), Some(s), Some(p)) => (i, s, p),
-            _ => return Err("世界包内未找到 wrld_ PipelineManager".to_string()),
-        };
+        if patched_nodes.is_empty() {
+            return Err("世界包内未找到 wrld_ PipelineManager".to_string());
+        }
 
-        let detected_plat = sf.target_platform;
+        let detected_plat = patched_nodes[0].1.target_platform;
         if let Some(exp_plat) = expected_target_platform {
             if detected_plat != exp_plat {
                 return Err(format!(
@@ -798,20 +799,27 @@ pub fn hotswap_world(
             }
         }
 
-        let pm_info = sf.objects.get(&pm_pid).ok_or("找不到世界 PipelineManager")?;
-        let mut pm_val = sf.read_object(pm_info)?;
-        set_string_field(&mut pm_val, "blueprintId", new_world_id)?;
-        let mut replacements = HashMap::new();
-        replacements.insert(pm_pid, sf.serialize_object(pm_info, &pm_val)?);
-
-        let rebuilt_sf = sf.rebuild_bytes(&replacements, None, None)?;
         let mut replaced_nodes = HashMap::new();
-        replaced_nodes.insert(node_idx, rebuilt_sf);
+        let mut verify_indices = Vec::with_capacity(patched_nodes.len());
+        for (node_idx, sf, pm_pids) in &patched_nodes {
+            let mut replacements = HashMap::new();
+            for &pm_pid in pm_pids {
+                let pm_info = sf.objects.get(&pm_pid).ok_or("找不到世界 PipelineManager")?;
+                let mut pm_val = sf.read_object(pm_info)?;
+                set_string_field(&mut pm_val, "blueprintId", new_world_id)?;
+                replacements.insert(pm_pid, sf.serialize_object(pm_info, &pm_val)?);
+            }
+            let rebuilt_sf = sf.rebuild_bytes(&replacements, None, None)?;
+            replaced_nodes.insert(*node_idx, rebuilt_sf);
+            verify_indices.push(*node_idx);
+        }
 
         bundle.write_uncompressed_bundle(&tmp_payload, &replaced_nodes, None, None, &tmp_raw)?;
 
         let cab_summary = "world CAB unchanged (scene bundle name preserved)".to_string();
-        verify_world_raw_bundle(&tmp_raw, node_idx, new_world_id)?;
+        for node_idx in verify_indices {
+            verify_world_raw_bundle(&tmp_raw, node_idx, new_world_id)?;
+        }
         on_log(&format!("[HOTSWAP] 世界回读校验通过：worldId={new_world_id}, platform={detected_plat}"));
         if let Some(cb) = on_progress {
             cb(45);

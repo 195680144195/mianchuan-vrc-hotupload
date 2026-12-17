@@ -8,8 +8,8 @@ use crate::types::{
 };
 use crate::unityfs::{sha256_file, BundleCompression, UnityFsBundle};
 use crate::vrc_api::{
-    extract_file_id, VrcApiClient, WorldRecordPayload, DEFAULT_UNITY_VERSION, PLATFORM_ANDROID,
-    PLATFORM_PC,
+    extract_file_id, ApiContext, VrcApiClient, WorldRecordPayload, DEFAULT_UNITY_VERSION,
+    PLATFORM_ANDROID, PLATFORM_PC,
 };
 use crate::world_sign;
 use chrono::{Local, Utc};
@@ -198,7 +198,7 @@ impl PipelineManager {
     }
 
     pub fn delete_checkpoint(&self, task_id: &str) -> Result<(), String> {
-        let p = self.checkpoint_path(task_id);
+        let p = self.checked_checkpoint_path(task_id)?;
         if p.exists() {
             fs::remove_file(&p).map_err(|e| format!("删除断点失败: {e}"))?;
         }
@@ -236,15 +236,26 @@ impl PipelineManager {
         out
     }
 
+    fn checked_checkpoint_path(&self, task_id: &str) -> Result<PathBuf, String> {
+        if !is_safe_task_id(task_id) {
+            return Err(format!("无效的任务/断点 ID: {task_id}"));
+        }
+        Ok(self.checkpoints_dir().join(format!("{task_id}.json")))
+    }
+
     fn checkpoint_path(&self, task_id: &str) -> PathBuf {
-        self.checkpoints_dir().join(format!("{task_id}.json"))
+        self.checked_checkpoint_path(task_id)
+            .unwrap_or_else(|_| self.checkpoints_dir().join("invalid_task.json"))
     }
 
     fn save_checkpoint(&self, cp: &TaskCheckpoint) {
+        let Ok(path) = self.checked_checkpoint_path(&cp.task_id) else {
+            return;
+        };
         let mut copy = cp.clone();
         copy.updated_at_utc = Utc::now().to_rfc3339();
         if let Ok(json) = serde_json::to_string_pretty(&copy) {
-            let _ = fs::write(self.checkpoint_path(&copy.task_id), json);
+            let _ = fs::write(path, json);
         }
     }
 
@@ -317,8 +328,9 @@ impl PipelineManager {
 
     fn append_log(&self, job: &Arc<JobEntry>, raw_msg: &str) {
         let line = format_log_entry(raw_msg);
+        let ui_line = line.trim_end_matches(['\r', '\n']).to_string();
         if let Ok(mut g) = job.logs.lock() {
-            g.push(line.clone());
+            g.push(ui_line.clone());
             if g.len() > 2000 {
                 let drop_n = g.len() - 2000;
                 g.drain(0..drop_n);
@@ -326,7 +338,7 @@ impl PipelineManager {
         }
         if let Ok(mut fg) = job.log_file.lock() {
             if let Some(f) = fg.as_mut() {
-                let _ = writeln!(f, "{line}");
+                let _ = write!(f, "{line}");
                 let _ = f.flush();
             }
         }
@@ -335,7 +347,7 @@ impl PipelineManager {
             .lock()
             .map(|s| s.job_id.clone())
             .unwrap_or_default();
-        self.emit("job_log", json!({ "job_id": job_id, "line": line }));
+        self.emit("job_log", json!({ "job_id": job_id, "line": ui_line }));
     }
 
     fn update_job<F: FnOnce(&mut UploadJobSnapshot)>(&self, job: &Arc<JobEntry>, f: F) {
@@ -409,9 +421,15 @@ impl PipelineManager {
         };
         default_cover::validate_cover_image(&image_path)?;
 
-        let task_id = resume_task_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("av_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let task_id = match resume_task_id.filter(|s| !s.trim().is_empty()) {
+            Some(id) => {
+                if !is_safe_task_id(&id) {
+                    return Err(format!("无效的任务 ID: {id}"));
+                }
+                id
+            }
+            None => format!("av_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+        };
         if self.is_job_running(&task_id) {
             return Err("该任务正在运行中，请勿重复恢复或启动。".to_string());
         }
@@ -500,6 +518,8 @@ impl PipelineManager {
             image_path: image_path.display().to_string(),
             image_sha256: cover_sha256.clone(),
             stage: "preflight".to_string(),
+            description: req.description.clone(),
+            release_status: release_status.clone(),
             ..Default::default()
         };
         self.save_checkpoint(&cp);
@@ -521,7 +541,7 @@ impl PipelineManager {
         } else {
             preflight::normalize_avatar_unity_version(&src_pf.unity_version)
         };
-        self.api.set_context(&unity_ver, PLATFORM_PC);
+        let api_ctx = ApiContext::new(&unity_ver, PLATFORM_PC);
         cp.unity_version = unity_ver.clone();
         log(&format!("[UPLOAD] 使用 UnityVersion: {unity_ver}"));
 
@@ -613,6 +633,7 @@ impl PipelineManager {
             let (bfid, bundle_url) = self.api.upload_file(
                 &swapped,
                 &bundle_friendly,
+                &api_ctx,
                 Some(cancel.clone()),
                 &log,
                 Some(prog_cb),
@@ -630,6 +651,7 @@ impl PipelineManager {
             let (ifid, image_url) = self.api.upload_file(
                 image_path,
                 &image_friendly,
+                &api_ctx,
                 Some(cancel.clone()),
                 &log,
                 None,
@@ -665,6 +687,7 @@ impl PipelineManager {
             };
             let sec = self.api.wait_for_avatar_security_analysis(
                 &bundle_file_id,
+                &api_ctx,
                 Some(&cancel),
                 &log,
                 Some(&on_sec_prog),
@@ -716,8 +739,13 @@ impl PipelineManager {
         let _ = fs::remove_file(&swapped);
         if flow_res.is_err() {
             // Fixed rollback: ignores user cancel flag so remote records are genuinely deleted
-            self.api
-                .rollback_avatar_and_files(&avatar_id, &image_file_id, &bundle_file_id, &log);
+            self.api.rollback_avatar_and_files(
+                &avatar_id,
+                &image_file_id,
+                &bundle_file_id,
+                &api_ctx,
+                &log,
+            );
         }
         flow_res
     }
@@ -781,10 +809,15 @@ impl PipelineManager {
             (None, None) => "",
         };
 
-        let task_id = resume_checkpoint
-            .as_ref()
-            .map(|c| c.task_id.clone())
-            .unwrap_or_else(|| format!("wrld_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let task_id = match resume_checkpoint.as_ref().map(|c| c.task_id.clone()) {
+            Some(id) => {
+                if !is_safe_task_id(&id) {
+                    return Err(format!("无效的断点任务 ID: {id}"));
+                }
+                id
+            }
+            None => format!("wrld_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+        };
         if self.is_job_running(&task_id) {
             return Err("该世界任务正在运行中，请勿重复恢复或启动。".to_string());
         }
@@ -889,8 +922,8 @@ impl PipelineManager {
 
         if update_existing {
             log(&format!("[WORLD] 核对已有世界归属: {target_world_id}"));
-            match self.api.get_world(&target_world_id, Some(&cancel), &log) {
-                Ok(meta) => {
+            match self.api.get_world(&target_world_id, Some(&cancel), &log)? {
+                Some(meta) => {
                     if !meta.author_id.is_empty()
                         && !current_user_id.is_empty()
                         && !meta.author_id.eq_ignore_ascii_case(&current_user_id)
@@ -910,16 +943,24 @@ impl PipelineManager {
                     recommended_capacity = meta.recommended_capacity;
                     existing_tags = meta.tags;
                 }
-                Err(_) if resume_cp.is_some() => {
-                    // Resuming a brand-new world that hasn't been POSTed yet
+                None if resume_cp.is_some() => {
+                    // Resuming a brand-new world that hasn't been POSTed yet (HTTP 404)
                     update_existing = false;
                 }
-                Err(e) => return Err(e),
+                None => {
+                    return Err(format!("指定的目标世界不存在 (HTTP 404): {target_world_id}"));
+                }
             }
         } else {
             target_world_id = format!("wrld_{}", uuid::Uuid::new_v4());
             log(&format!("[WORLD] 生成新 World ID: {target_world_id}"));
         }
+
+        let quest_source_saved = quest_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let quest_sig_saved = req.quest_signature_path.trim().to_string();
 
         let mut platforms: Vec<(String, i32, PathBuf, String)> = Vec::new();
         if let Some(p) = pc_path {
@@ -947,10 +988,13 @@ impl PipelineManager {
             .unwrap_or_default();
         let mut shared_image_url = String::new();
         if !shared_image_file_id.is_empty() {
-            if let Ok(Some(url)) =
-                self.api
-                    .check_file_complete(&shared_image_file_id, Some(&cancel), &log)
-            {
+            let default_ctx = ApiContext::default();
+            if let Ok(Some(url)) = self.api.check_file_complete(
+                &shared_image_file_id,
+                &default_ctx,
+                Some(&cancel),
+                &log,
+            ) {
                 log(&format!(
                     "[RESUME] 复用已上传完成的封面文件: {shared_image_file_id}"
                 ));
@@ -973,7 +1017,7 @@ impl PipelineManager {
             } else {
                 DEFAULT_UNITY_VERSION.to_string()
             };
-            self.api.set_context(&unity_ver, &plat_str);
+            let api_ctx = ApiContext::new(&unity_ver, &plat_str);
 
             let prepared_cache_path = self.runtime_dir.join("prepared_cache").join(format!(
                 "{}_{}_{}.vrcw",
@@ -1010,6 +1054,18 @@ impl PipelineManager {
                 unity_version: unity_ver.clone(),
                 stage: "hotswap".to_string(),
                 updated_at_utc: String::new(),
+                description: world_desc.clone(),
+                release_status: release_status.clone(),
+                quest_source_path: if plat_str == PLATFORM_PC {
+                    quest_source_saved.clone()
+                } else {
+                    String::new()
+                },
+                quest_signature_path: if plat_str == PLATFORM_PC {
+                    quest_sig_saved.clone()
+                } else {
+                    String::new()
+                },
             };
             self.save_checkpoint(&cp);
 
@@ -1062,8 +1118,13 @@ impl PipelineManager {
                 .unwrap_or(0);
             self.update_job(job, |s| s.local_progress = 100);
 
-            // World signature resolution: explicit .txt file OR VRCF footer (never forged)
+            // World signature resolution: explicit .txt file OR original bundle VRCF footer (never forged)
             let world_sig: Option<String> = if !sig_txt_path.is_empty() {
+                let sig_meta = fs::metadata(&sig_txt_path)
+                    .map_err(|e| format!("读取世界签名文件属性失败 ({sig_txt_path}): {e}"))?;
+                if sig_meta.len() > 1024 * 1024 {
+                    return Err("所选世界签名 .txt 文件超过 1 MiB 限制。".to_string());
+                }
                 let raw = fs::read_to_string(&sig_txt_path)
                     .map_err(|e| format!("读取世界签名文件失败 ({sig_txt_path}): {e}"))?;
                 let trimmed = raw.trim().to_string();
@@ -1073,9 +1134,9 @@ impl PipelineManager {
                 log("[SIGN] 使用用户提供的外部世界签名 (.txt)。");
                 Some(trimmed)
             } else {
-                match world_sign::extract_world_signature(&prepared_cache_path)? {
+                match world_sign::extract_world_signature(&vrcw_path)? {
                     Some(s) => {
-                        log("[SIGN] 已从世界包 VRCF 尾部提取内嵌 worldSignature。");
+                        log("[SIGN] 已从原始世界包 VRCF 尾部提取内嵌 worldSignature。");
                         Some(s)
                     }
                     None => {
@@ -1090,7 +1151,7 @@ impl PipelineManager {
             if !bundle_file_id.is_empty() {
                 if let Ok(Some(u)) =
                     self.api
-                        .check_file_complete(&bundle_file_id, Some(&cancel), &log)
+                        .check_file_complete(&bundle_file_id, &api_ctx, Some(&cancel), &log)
                 {
                     log(&format!(
                         "[RESUME] 复用已上传完成的世界 Bundle: {bundle_file_id}"
@@ -1132,6 +1193,7 @@ impl PipelineManager {
                 let (bfid, burl) = self.api.upload_file(
                     &prepared_cache_path,
                     &friendly,
+                    &api_ctx,
                     Some(cancel.clone()),
                     &log,
                     Some(prog_cb),
@@ -1154,6 +1216,7 @@ impl PipelineManager {
                 let (ifid, iurl) = self.api.upload_file(
                     image_path,
                     &img_friendly,
+                    &api_ctx,
                     Some(cancel.clone()),
                     &log,
                     None,
@@ -1199,6 +1262,7 @@ impl PipelineManager {
             };
             let file_proc_status = self.api.wait_for_world_file_processing(
                 &bundle_file_id,
+                &api_ctx,
                 Some(&cancel),
                 &log,
                 Some(&on_wp),
@@ -1207,6 +1271,11 @@ impl PipelineManager {
                 "[DONE] 世界平台 {plat_str} 提交完成: {target_world_id} (fileStatus={file_proc_status})"
             ));
 
+            let receipt_bundle_id = if !bundle_file_id.is_empty() {
+                bundle_file_id.clone()
+            } else {
+                extract_file_id(&bundle_url)
+            };
             receipts.push(UploadReceipt {
                 receipt_id: format!(
                     "rcpt_wrld_{}_{}_{}",
@@ -1218,7 +1287,7 @@ impl PipelineManager {
                 name: world_name.clone(),
                 platform: plat_str,
                 resource_id: target_world_id.clone(),
-                bundle_file_id: extract_file_id(&bundle_url),
+                bundle_file_id: receipt_bundle_id,
                 image_file_id: shared_image_file_id.clone(),
                 source_path: vrcw_path.display().to_string(),
                 source_sha256,
@@ -1492,12 +1561,20 @@ fn normalize_world_pair_key(stem: &str) -> String {
     s.trim().trim_matches(|c| c == '_' || c == '-').to_string()
 }
 
+fn is_safe_task_id(task_id: &str) -> bool {
+    !task_id.is_empty()
+        && task_id.len() <= 64
+        && task_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn extract_world_id_hint(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let Some(idx) = lower.find("wrld_") else {
         return String::new();
     };
-    if idx + 41 <= text.len() {
+    if idx + 41 <= text.len() && text.is_char_boundary(idx + 41) {
         let cand = &text[idx..idx + 41];
         if preflight::is_standard_world_id(cand) {
             return cand.to_string();
@@ -1527,6 +1604,29 @@ fn summarize_preflight_errors(report: &crate::types::PreflightReport) -> String 
         "未知预检阻断项".to_string()
     } else {
         msgs.join("; ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_world_id_hint_does_not_panic() {
+        assert_eq!(extract_world_id_hint("wrld_中文测试世界名称非常长测试测试测试"), "");
+        assert_eq!(
+            extract_world_id_hint("my_wrld_12345678-1234-1234-1234-1234567890ab_pc"),
+            "wrld_12345678-1234-1234-1234-1234567890ab"
+        );
+    }
+
+    #[test]
+    fn safe_task_id_blocks_traversal() {
+        assert!(is_safe_task_id("av_0123456789ab"));
+        assert!(!is_safe_task_id("../vrc_auth"));
+        assert!(!is_safe_task_id("a/b"));
+        assert!(!is_safe_task_id("a\\b"));
+        assert!(!is_safe_task_id(""));
     }
 }
 

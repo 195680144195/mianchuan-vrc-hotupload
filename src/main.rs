@@ -82,7 +82,7 @@ fn main() {
 fn run_cli(args: &[String]) -> i32 {
     match args[0].as_str() {
         "--self-test" => {
-            println!("[SELF-TEST] Mianchuan Uploader Rust v{}", env!("CARGO_PKG_VERSION"));
+            println!("[SELF-TEST] VRC Hot Uploader Rust v{}", env!("CARGO_PKG_VERSION"));
             let md4 = cab_patch::md4_hex_lower("test");
             if md4 != "db346d691d7acc4dc2625db19f9e3f52" {
                 eprintln!("[FAIL] MD4 RFC1320 mismatch: {md4}");
@@ -356,6 +356,9 @@ fn run_gui() -> Result<(), String> {
     let ipc_proxy = proxy.clone();
     let webview = WebViewBuilder::new()
         .with_html(ui_html::INDEX_HTML)
+        .with_navigation_handler(|uri| uri == "about:blank")
+        .with_new_window_req_handler(|_| false)
+        .with_drag_drop_handler(|_| true)
         .with_ipc_handler(move |msg| {
             let raw = msg.body().to_string();
             let api_c = ipc_api.clone();
@@ -481,7 +484,7 @@ fn handle_ipc(
                 _ => pipeline.logs_dir(),
             };
             let _ = std::fs::create_dir_all(&dir);
-            let _ = Command::new("explorer").arg(&dir).spawn();
+            let _ = Command::new(windows_system_exe("explorer.exe")).arg(&dir).spawn();
             Ok(json!({ "path": dir.display().to_string() }))
         }
         "preflight_avatar" => {
@@ -527,7 +530,9 @@ fn handle_ipc(
             if log_path.is_empty() || !Path::new(&log_path).exists() {
                 return Err("日志文件尚未生成或不存在。".to_string());
             }
-            let _ = Command::new("notepad.exe").arg(&log_path).spawn();
+            let _ = Command::new(windows_system_exe(r"System32\notepad.exe"))
+                .arg(&log_path)
+                .spawn();
             Ok(json!({ "path": log_path }))
         }
         "get_job_logs" => {
@@ -556,9 +561,13 @@ fn handle_ipc(
                 let req = UploadAvatarRequest {
                     vrca_path: cp.source_path.clone(),
                     name: cp.name.clone(),
-                    description: String::new(),
+                    description: cp.description.clone(),
                     image_path: cp.image_path.clone(),
-                    release_status: "private".to_string(),
+                    release_status: if cp.release_status.trim().is_empty() {
+                        "private".to_string()
+                    } else {
+                        cp.release_status.clone()
+                    },
                 };
                 let snap = pipeline.start_avatar_upload(req, Some(cp.task_id))?;
                 Ok(json!(snap))
@@ -573,18 +582,18 @@ fn handle_ipc(
                 } else {
                     (
                         cp.source_path.clone(),
-                        String::new(),
+                        cp.quest_source_path.clone(),
                         cp.signature_path.clone(),
-                        String::new(),
+                        cp.quest_signature_path.clone(),
                     )
                 };
                 let req = UploadWorldRequest {
                     pc_vrcw_path: pc_path,
                     quest_vrcw_path: quest_path,
                     name: cp.name.clone(),
-                    description: String::new(),
+                    description: cp.description.clone(),
                     image_path: cp.image_path.clone(),
-                    release_status: "private".to_string(),
+                    release_status: cp.release_status.clone(),
                     world_id: cp.target_id.clone(),
                     pc_signature_path: pc_sig,
                     quest_signature_path: quest_sig,
@@ -622,7 +631,11 @@ fn handle_ipc(
                 return Err("封面图片超过 16 MiB，无法预览。".to_string());
             }
             let bytes = std::fs::read(&target).map_err(|e| format!("读取封面失败: {e}"))?;
-            let (data_url, _) = bytes_to_image_data_url(&bytes);
+            let Some((mime, _)) = detect_image_mime_ext_strict(&bytes) else {
+                return Err("所选文件不是受支持的图片格式（仅支持 PNG / JPG / WebP / GIF）。".to_string());
+            };
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let data_url = format!("data:{mime};base64,{b64}");
             Ok(json!({
                 "data_url": data_url,
                 "is_default": is_default,
@@ -743,25 +756,18 @@ fn handle_ipc(
                 } else {
                     item.name.clone()
                 };
-                let safe_name: String = raw_name
-                    .trim()
-                    .chars()
-                    .map(|c| match c {
-                        '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-                        _ => c,
-                    })
-                    .collect();
-                let safe_name = if safe_name.is_empty() {
-                    item.id.clone()
-                } else {
-                    safe_name
-                };
-                let short_id = if !item.avatar_id.is_empty() {
+                let safe_name = sanitize_filename_component(&raw_name, &item.id);
+                let raw_short_id = if !item.avatar_id.is_empty() {
                     item.avatar_id.chars().take(13).collect::<String>()
                 } else {
                     item.id.chars().take(13).collect::<String>()
                 };
-                let item_dir = Path::new(target_dir).join(format!("{safe_name}_{short_id}"));
+                let short_id = sanitize_filename_component(&raw_short_id, "item");
+                let folder_name = sanitize_filename_component(
+                    &format!("{safe_name}_{short_id}"),
+                    &format!("avatar_{}", idx + 1),
+                );
+                let item_dir = Path::new(target_dir).join(&folder_name);
                 let _ = std::fs::create_dir_all(&item_dir);
                 let out_path = item_dir.join(format!("{safe_name}.vrca"));
                 push_event(
@@ -866,18 +872,94 @@ fn fetch_or_load_remote_cover(
     Ok((data_url, true))
 }
 
-fn detect_image_mime_ext(bytes: &[u8]) -> (&'static str, &'static str) {
-    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        ("image/png", "png")
-    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        ("image/jpeg", "jpg")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        ("image/webp", "webp")
-    } else if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        ("image/gif", "gif")
-    } else {
-        ("image/png", "png")
+fn windows_system_exe(relative: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join(relative)
+}
+
+fn sanitize_filename_component(raw: &str, fallback: &str) -> String {
+    fn clean_once(s: &str) -> String {
+        let mut out: String = s
+            .trim()
+            .chars()
+            .filter(|&c| !c.is_control())
+            .map(|c| match c {
+                '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                _ => c,
+            })
+            .take(80)
+            .collect();
+        while out.ends_with('.') || out.ends_with(' ') {
+            out.pop();
+        }
+        while out.starts_with('.') || out.starts_with(' ') {
+            out.remove(0);
+        }
+        out
     }
+
+    let mut name = clean_once(raw);
+    if name.is_empty() || name == "." || name == ".." {
+        name = clean_once(fallback);
+    }
+    if name.is_empty() || name == "." || name == ".." {
+        name = "item".to_string();
+    }
+    let stem_upper = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        name.insert(0, '_');
+    }
+    name
+}
+
+fn detect_image_mime_ext_strict(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        Some(("image/png", "png"))
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some(("image/jpeg", "jpg"))
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(("image/webp", "webp"))
+    } else if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        Some(("image/gif", "gif"))
+    } else {
+        None
+    }
+}
+
+fn detect_image_mime_ext(bytes: &[u8]) -> (&'static str, &'static str) {
+    detect_image_mime_ext_strict(bytes).unwrap_or(("image/png", "png"))
 }
 
 fn bytes_to_image_data_url(bytes: &[u8]) -> (String, &'static str) {

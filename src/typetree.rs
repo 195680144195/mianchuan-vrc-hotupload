@@ -304,7 +304,7 @@ impl TypeTreeNode {
             if !(0..=100_000).contains(&child_count) {
                 return Err("非法 TypeTree 子节点数".to_string());
             }
-            let mut children = Vec::with_capacity(child_count as usize);
+            let mut children = Vec::with_capacity((child_count as usize).min(256));
             for _ in 0..child_count {
                 children.push(rec(r, ver, level + 1)?);
             }
@@ -1152,6 +1152,9 @@ fn write_value(
         },
         _ if !node.children.is_empty() && node.children[0].type_name == "Array" => {
             let arr_node = &node.children[0];
+            if arr_node.children.len() != 2 {
+                return Err("非法的 TypeTree Array 结构".to_string());
+            }
             if arr_node.is_aligned() {
                 align = true;
             }

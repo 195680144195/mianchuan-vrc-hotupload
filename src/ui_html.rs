@@ -2,8 +2,9 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>眠川 VRC 热上传 v2.0</title>
+<title>VRC 热上传 v2.0</title>
 <style>
 :root {
   --bg: #0f1218;
@@ -197,7 +198,7 @@ button.danger:hover:not(:disabled) { background: rgba(255,92,108,.3); color: #ff
 <div class="app">
   <aside class="sidebar">
     <div class="brand">
-      <h1>眠川 VRC 热上传</h1>
+      <h1>VRC 热上传</h1>
       <div class="sub">v2.0 · Pure Rust 单文件架构</div>
       <div class="lang-bar" id="langBar">
         <button class="lang-btn" data-lang="zh">中文</button>
@@ -591,7 +592,8 @@ button.danger:hover:not(:disabled) { background: rgba(255,92,108,.3); color: #ff
   function esc(s) {
     return String(s == null ? "" : s)
       .replace(/&/g, "&amp;").replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      .replace(/>/g, "&gt;").replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function fmtBytes(n) {
@@ -686,6 +688,8 @@ button.danger:hover:not(:disabled) { background: rgba(255,92,108,.3); color: #ff
   });
 
   document.getElementById("btnCancel2fa").addEventListener("click", () => {
+    document.getElementById("twoFaCode").value = "";
+    document.getElementById("loginPass").value = "";
     document.getElementById("twoFaForm").style.display = "none";
     document.getElementById("loginForm").style.display = "block";
   });
@@ -890,7 +894,7 @@ button.danger:hover:not(:disabled) { background: rgba(255,92,108,.3); color: #ff
       '<div class="list-item">' +
       '<div class="row" style="justify-content:space-between">' +
       '<div><b>' + esc(item.name) + '</b> <span class="pill">' + esc(item.platform_label) + '</span> <span class="muted">' + fmtBytes(item.size_bytes) + '</span></div>' +
-      '<div class="row"><button onclick="window.__loadScan(' + idx + ')">载入表单</button></div>' +
+      '<div class="row"><button data-action="load-scan" data-idx="' + idx + '">载入表单</button></div>' +
       '</div>' +
       '<div class="small-note">' + esc(item.pc_path || item.quest_path) + '</div>' +
       (item.cover_path ? '<div class="small-note">封面: ' + esc(item.cover_path) + '</div>' : '') +
@@ -898,6 +902,13 @@ button.danger:hover:not(:disabled) { background: rgba(255,92,108,.3); color: #ff
       '</div>'
     ).join("");
   }
+
+  document.getElementById("scanList").addEventListener("click", (e) => {
+    const btn = e.target.closest('button[data-action="load-scan"]');
+    if (!btn) return;
+    const idx = Number(btn.dataset.idx);
+    if (!Number.isNaN(idx)) window.__loadScan(idx);
+  });
 
   window.__loadScan = function(idx) {
     const item = state.scanEntries[idx];
@@ -971,7 +982,11 @@ button.danger:hover:not(:disabled) { background: rgba(255,92,108,.3); color: #ff
   }
 
   function updateJobCardInPlace(j) {
-    const card = document.querySelector('#jobsList .list-item[data-job-id="' + j.job_id + '"]');
+    const cards = document.querySelectorAll("#jobsList .list-item");
+    let card = null;
+    for (const c of cards) {
+      if (c.dataset.jobId === j.job_id) { card = c; break; }
+    }
     if (!card) return false;
     const stageEl = card.querySelector(".js-stage");
     const barEl = card.querySelector(".js-bar");
@@ -1032,10 +1047,10 @@ button.danger:hover:not(:disabled) { background: rgba(255,92,108,.3); color: #ff
         '<span class="pill ' + pillCls + '">' + jobStateLabel(j.state) + '</span> ' +
         '<span class="pill ' + pillCls + ' js-stage">' + esc(j.stage) + '</span></div>' +
         '<div class="row">' +
-        (j.resource_id ? '<button onclick="window.__copyText(\'' + esc(j.resource_id) + '\')">复制 ID</button>' : '') +
-        (j.state === "running" ? '<button class="danger" onclick="window.__cancelJob(\'' + esc(j.job_id) + '\')">停止</button>' : '') +
-        '<button onclick="window.__toggleLog(\'' + esc(j.job_id) + '\')">' + (openLog ? '隐藏日志' : '查看日志') + '</button>' +
-        '<button onclick="window.__openLogFile(\'' + esc(j.job_id) + '\')">记事本打开</button>' +
+        (j.resource_id ? '<button data-action="copy" data-text="' + esc(j.resource_id) + '">复制 ID</button>' : '') +
+        (j.state === "running" ? '<button class="danger" data-action="cancel-job" data-job-id="' + esc(j.job_id) + '">停止</button>' : '') +
+        '<button data-action="toggle-log" data-job-id="' + esc(j.job_id) + '">' + (openLog ? '隐藏日志' : '查看日志') + '</button>' +
+        '<button data-action="open-log" data-job-id="' + esc(j.job_id) + '">记事本打开</button>' +
         '</div></div>' +
         '<div class="job-meta"><span>任务编号: <code>#' + esc(j.job_id) + '</code></span><span>' + timeInfo + '</span><span>总进度: <b class="js-total">' + j.total_progress + '%</b></span></div>' +
         '<div class="progress-wrap"><div class="progress-track"><div class="progress-bar' + barCls + ' js-bar" style="width:' + j.total_progress + '%"></div></div>' +
@@ -1052,6 +1067,16 @@ button.danger:hover:not(:disabled) { background: rgba(255,92,108,.3); color: #ff
     }).join("");
     state.jobs.forEach(j => hydrateJobThumb(j.job_id, j.image_path));
   }
+
+  document.getElementById("jobsList").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-action]");
+    if (!btn) return;
+    const act = btn.dataset.action;
+    if (act === "copy") window.__copyText(btn.dataset.text || "");
+    else if (act === "cancel-job") window.__cancelJob(btn.dataset.jobId || "");
+    else if (act === "toggle-log") window.__toggleLog(btn.dataset.jobId || "");
+    else if (act === "open-log") window.__openLogFile(btn.dataset.jobId || "");
+  });
 
   window.__toggleLog = async function(jobId) {
     state.expandedLogs[jobId] = !state.expandedLogs[jobId];
@@ -1090,13 +1115,21 @@ button.danger:hover:not(:disabled) { background: rgba(255,92,108,.3); color: #ff
       '<div class="row" style="justify-content:space-between">' +
       '<div><b>' + esc(cp.name) + '</b> <span class="pill warn">' + esc(cp.kind + ' · ' + cp.stage) + '</span> <span class="muted"><code>#' + esc(cp.task_id) + '</code></span></div>' +
       '<div class="row">' +
-      '<button class="primary" onclick="window.__resumeCp(\'' + esc(cp.task_id) + '\', this)">断点续传</button>' +
-      '<button class="danger" onclick="window.__deleteCp(\'' + esc(cp.task_id) + '\')">删除</button>' +
+      '<button class="primary" data-action="resume-cp" data-task-id="' + esc(cp.task_id) + '">断点续传</button>' +
+      '<button class="danger" data-action="delete-cp" data-task-id="' + esc(cp.task_id) + '">删除</button>' +
       '</div></div>' +
       '<div class="small-note">目标 ID: ' + esc(cp.target_id || "(待生成)") + ' | 源文件: ' + esc(cp.source_path) + '</div>' +
       '</div>'
     ).join("");
   }
+
+  document.getElementById("checkpointsList").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-action]");
+    if (!btn) return;
+    const act = btn.dataset.action;
+    if (act === "resume-cp") window.__resumeCp(btn.dataset.taskId || "", btn);
+    else if (act === "delete-cp") window.__deleteCp(btn.dataset.taskId || "");
+  });
 
   window.__resumeCp = async function(taskId, btnEl) {
     if (btnEl) { btnEl.disabled = true; btnEl.textContent = "恢复中..."; }
@@ -1215,8 +1248,8 @@ button.danger:hover:not(:disabled) { background: rgba(255,92,108,.3); color: #ff
         const thumbUrl = (f.thumbnail_image_url || f.image_url || "").trim();
         const cachedThumb = state.remoteImgCache[f.id] || (thumbUrl && state.remoteImgCache[thumbUrl]);
         const thumbAttr = cachedThumb ? (' src="' + cachedThumb + '"') : '';
-        return '<tr' + selCls + ' data-file-id="' + esc(f.id) + '" onclick="window.__selectDlRow(\'' + esc(f.id) + '\')">' +
-          '<td onclick="event.stopPropagation()"><input type="checkbox" class="dl-chk" value="' + esc(f.id) + '" /></td>' +
+        return '<tr' + selCls + ' data-file-id="' + esc(f.id) + '">' +
+          '<td data-stop-row="1"><input type="checkbox" class="dl-chk" value="' + esc(f.id) + '" /></td>' +
           '<td style="word-break:break-all"><div class="dl-name-cell">' +
           '<img class="dl-row-thumb" id="dl-thumb-' + esc(f.id) + '"' + thumbAttr + ' alt="" />' +
           '<div style="min-width:0;flex:1"><b>' + esc(f.avatar_name || f.name) + '</b>' +
@@ -1228,6 +1261,12 @@ button.danger:hover:not(:disabled) { background: rgba(255,92,108,.3); color: #ff
           '</tr>';
       }).join("") + '</tbody></table>';
   }
+
+  document.getElementById("dlList").addEventListener("click", (e) => {
+    if (e.target.closest('[data-stop-row="1"], input.dl-chk')) return;
+    const tr = e.target.closest("tr[data-file-id]");
+    if (tr && tr.dataset.fileId) selectDlPreview(tr.dataset.fileId);
+  });
 
   document.getElementById("btnDownloadSelected").addEventListener("click", async () => {
     const ids = Array.from(document.querySelectorAll(".dl-chk:checked")).map(c => c.value);
@@ -1267,7 +1306,7 @@ button.danger:hover:not(:disabled) { background: rgba(255,92,108,.3); color: #ff
       return '<div class="card">' +
         '<div class="row" style="justify-content:space-between">' +
         '<div><b>' + esc(r.name) + '</b> <span class="pill ok">' + esc(r.kind.toUpperCase() + ' · ' + r.platform) + '</span> <span class="muted">' + esc((r.created_at_utc || "").slice(0, 19)) + '</span></div>' +
-        '<div class="row"><button onclick="window.__copyText(\'' + esc(r.resource_id) + '\')">复制 ID</button></div>' +
+        '<div class="row"><button data-action="copy" data-text="' + esc(r.resource_id) + '">复制 ID</button></div>' +
         '</div>' +
         '<div class="kv">' +
         '<div class="k">资源 ID</div><div class="v">' + esc(r.resource_id) + '</div>' +
@@ -1281,9 +1320,14 @@ button.danger:hover:not(:disabled) { background: rgba(255,92,108,.3); color: #ff
     }).join("");
   }
 
+  document.getElementById("receiptsList").addEventListener("click", (e) => {
+    const btn = e.target.closest('button[data-action="copy"]');
+    if (btn) window.__copyText(btn.dataset.text || "");
+  });
+
   // 4-Language Live Switcher (zh / en / ja / ko)
   const I18N_DICT = {
-    "眠川 VRC 热上传": { en: "Mianchuan VRC Uploader", ja: "眠川 VRC アップローダー", ko: "몐촨 VRC 업로더" },
+    "VRC 热上传": { en: "VRC Hot Uploader", ja: "VRC ホットアップローダー", ko: "VRC 핫 업로더" },
     "v2.0 · Pure Rust 单文件架构": { en: "v2.0 · Pure Rust Single-File", ja: "v2.0 · Pure Rust 単一ファイル", ko: "v2.0 · Pure Rust 단일 파일" },
     "01 模型上传": { en: "01 Avatar Upload", ja: "01 アバター", ko: "01 아바타 업로드" },
     "02 世界上传": { en: "02 World Upload", ja: "02 ワールド", ko: "02 월드 업로드" },

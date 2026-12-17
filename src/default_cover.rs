@@ -7,7 +7,7 @@ pub const MAX_COVER_BYTES: u64 = 3 * 1024 * 1024;
 pub fn ensure_default_cover(runtime_dir: &Path) -> Result<PathBuf, String> {
     let assets_dir = runtime_dir.join("assets");
     fs::create_dir_all(&assets_dir).map_err(|e| format!("创建默认封面目录失败: {e}"))?;
-    let path = assets_dir.join("mianchuan-cover-v2.png");
+    let path = assets_dir.join("default-cover-v2.png");
     if path.exists() && fs::metadata(&path).map(|m| m.len() > 256).unwrap_or(false) {
         return Ok(path);
     }

@@ -126,7 +126,7 @@ impl SerializedAssetFile {
         if !(0..=100_000).contains(&type_count) {
             return Err(format!("异常 SerializedType 数量: {type_count}"));
         }
-        let mut types = Vec::with_capacity(type_count as usize);
+        let mut types = Vec::with_capacity((type_count as usize).min(4096));
         for _ in 0..type_count {
             types.push(parse_serialized_type(
                 &mut r,
@@ -147,8 +147,8 @@ impl SerializedAssetFile {
         if !(0..=1_000_000).contains(&object_count) {
             return Err(format!("异常 ObjectInfo 数量: {object_count}"));
         }
-        let mut objects = HashMap::with_capacity(object_count as usize);
-        let mut object_order = Vec::with_capacity(object_count as usize);
+        let mut objects = HashMap::with_capacity((object_count as usize).min(4096));
+        let mut object_order = Vec::with_capacity((object_count as usize).min(4096));
         for _ in 0..object_count {
             let path_id = if big_id_enabled {
                 r.read_i64()?
@@ -206,6 +206,9 @@ impl SerializedAssetFile {
                 0
             };
 
+            if objects.contains_key(&path_id) {
+                return Err(format!("SerializedFile 存在重复 path_id: {path_id}"));
+            }
             object_order.push(path_id);
             objects.insert(
                 path_id,
@@ -418,9 +421,13 @@ impl SerializedAssetFile {
             if self.format_version >= 22 {
                 meta.write_i64(rel_start as i64);
             } else {
-                meta.write_u32(rel_start as u32);
+                let rel32 = u32::try_from(rel_start)
+                    .map_err(|_| format!("Object 偏移超过 32 位上限: {rel_start}"))?;
+                meta.write_u32(rel32);
             }
-            meta.write_u32(byte_size as u32);
+            let size32 = u32::try_from(byte_size)
+                .map_err(|_| format!("Object 大小超过 32 位上限: {byte_size}"))?;
+            meta.write_u32(size32);
             meta.write_i32(info.raw_type_id);
             if self.format_version < 16 {
                 meta.write_u16(info.legacy_class_id);
@@ -466,10 +473,16 @@ impl SerializedAssetFile {
             out.extend_from_slice(&(new_data_offset as u64).to_be_bytes());
             out.extend_from_slice(&0i64.to_be_bytes());
         } else {
-            out.extend_from_slice(&(metadata_size as u32).to_be_bytes());
-            out.extend_from_slice(&(total_file_size as u32).to_be_bytes());
+            let meta32 = u32::try_from(metadata_size)
+                .map_err(|_| "metadata_size 超过 32 位上限".to_string())?;
+            let total32 = u32::try_from(total_file_size)
+                .map_err(|_| "SerializedFile 总大小超过 32 位上限".to_string())?;
+            let off32 = u32::try_from(new_data_offset)
+                .map_err(|_| "data_offset 超过 32 位上限".to_string())?;
+            out.extend_from_slice(&meta32.to_be_bytes());
+            out.extend_from_slice(&total32.to_be_bytes());
             out.extend_from_slice(&self.format_version.to_be_bytes());
-            out.extend_from_slice(&(new_data_offset as u32).to_be_bytes());
+            out.extend_from_slice(&off32.to_be_bytes());
             out.push(big_endian_byte);
             out.extend_from_slice(&[0u8; 3]);
         }
