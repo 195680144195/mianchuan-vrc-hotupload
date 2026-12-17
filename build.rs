@@ -38,6 +38,7 @@ fn main() {
     sdk_build.compile("lzma_sdk");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=assets/app.ico");
         let mut res = winres::WindowsResource::new();
         if std::path::Path::new("assets/app.ico").exists() {
             res.set_icon("assets/app.ico");
@@ -50,7 +51,11 @@ fn main() {
                 let rc_path = std::path::Path::new(&out_dir).join("resource.rc");
                 let res_path = std::path::Path::new(&out_dir).join("resource.res");
                 if rc_path.exists() {
-                    let ok = std::process::Command::new("llvm-rc")
+                    let mut cmd = std::process::Command::new("llvm-rc");
+                    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+                        cmd.arg("/I").arg(manifest_dir);
+                    }
+                    let ok = cmd
                         .arg("/FO")
                         .arg(&res_path)
                         .arg(&rc_path)

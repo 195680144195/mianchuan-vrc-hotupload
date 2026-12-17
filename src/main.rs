@@ -25,14 +25,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::WindowBuilder;
-use wry::WebViewBuilder;
+use tao::window::{Icon, WindowBuilder};
+use wry::{PageLoadEvent, WebViewBuilder};
 
 #[derive(Debug)]
 enum UserEvent {
@@ -326,6 +326,65 @@ fn push_response(proxy: &EventLoopProxy<UserEvent>, id: u64, ok: bool, data: Val
     let _ = proxy.send_event(UserEvent::EvalJs(js));
 }
 
+fn is_data_html_uri(uri: &str) -> bool {
+    uri.get(..14)
+        .map(|prefix| prefix.eq_ignore_ascii_case("data:text/html"))
+        .unwrap_or(false)
+}
+
+fn load_window_icon() -> Option<Icon> {
+    const ICO_BYTES: &[u8] = include_bytes!("../assets/app.ico");
+    if ICO_BYTES.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ICO_BYTES[4], ICO_BYTES[5]]) as usize;
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        if base + 16 > ICO_BYTES.len() {
+            break;
+        }
+        let w = if ICO_BYTES[base] == 0 {
+            256
+        } else {
+            ICO_BYTES[base] as u32
+        };
+        let size = u32::from_le_bytes(ICO_BYTES[base + 8..base + 12].try_into().ok()?) as usize;
+        let offset = u32::from_le_bytes(ICO_BYTES[base + 12..base + 16].try_into().ok()?) as usize;
+        let Some(slice) = ICO_BYTES.get(offset..offset.checked_add(size)?) else {
+            continue;
+        };
+        if slice.len() >= 8 && &slice[..8] == b"\x89PNG\r\n\x1a\n" {
+            let better = match best {
+                None => true,
+                Some((bw, _)) => (w <= 64 && (bw > 64 || w > bw)) || (bw > 64 && w < bw),
+            };
+            if better {
+                best = Some((w, slice));
+            }
+        }
+    }
+    let (_, png_bytes) = best?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for px in raw.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Icon::from_rgba(rgba, info.width, info.height).ok()
+}
+
 fn run_gui() -> Result<(), String> {
     let runtime_dir = resolve_runtime_dir();
     let _ = std::fs::create_dir_all(&runtime_dir);
@@ -346,17 +405,44 @@ fn run_gui() -> Result<(), String> {
 
     let window = WindowBuilder::new()
         .with_title("眠川 VRC 热上传 v2.0")
+        .with_window_icon(load_window_icon())
         .with_inner_size(LogicalSize::new(1180.0, 780.0))
         .with_min_inner_size(LogicalSize::new(940.0, 620.0))
         .build(&event_loop)
         .map_err(|e| format!("创建窗口失败: {e}"))?;
 
+    let expected_data_uri = format!(
+        "data:text/html;charset=utf-8;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(ui_html::INDEX_HTML.as_bytes())
+    );
+    let allow_initial_data_html = Arc::new(AtomicBool::new(true));
+    let nav_allow_initial = allow_initial_data_html.clone();
+    let load_allow_initial = allow_initial_data_html.clone();
+
     let ipc_api = api.clone();
     let ipc_pipeline = pipeline.clone();
     let ipc_proxy = proxy.clone();
     let webview = WebViewBuilder::new()
+        .with_background_color((15, 18, 24, 255))
         .with_html(ui_html::INDEX_HTML)
-        .with_navigation_handler(|uri| uri == "about:blank")
+        .with_navigation_handler(move |uri| {
+            if uri.eq_ignore_ascii_case("about:blank") {
+                return true;
+            }
+            if uri == expected_data_uri {
+                nav_allow_initial.store(false, Ordering::SeqCst);
+                return true;
+            }
+            if is_data_html_uri(&uri) && nav_allow_initial.swap(false, Ordering::SeqCst) {
+                return true;
+            }
+            false
+        })
+        .with_on_page_load_handler(move |event, url| {
+            if matches!(event, PageLoadEvent::Finished) && is_data_html_uri(&url) {
+                load_allow_initial.store(false, Ordering::SeqCst);
+            }
+        })
         .with_new_window_req_handler(|_| false)
         .with_drag_drop_handler(|_| true)
         .with_ipc_handler(move |msg| {
